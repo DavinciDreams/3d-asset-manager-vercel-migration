@@ -310,6 +310,121 @@ def _attach_thumbnail(app, model_id):
         model.save()
 
 
+def _stored_file_exists(app, file_id):
+    try:
+        app.config["FILE_STORE"].get(file_id).read()
+        return True
+    except Exception:
+        return False
+
+
+def test_replace_model_file_preserves_asset_id_and_enrichment():
+    app = create_app()
+    client = app.test_client()
+    headers = {"Authorization": "Bearer test-token"}
+    source_glb = _minimal_glb({
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": []}],
+    })
+    replacement_glb = _minimal_glb({
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": []}],
+        "accessors": [{"max": [1.25]}],
+        "animations": [{"name": "Roar", "samplers": [{"input": 0}], "channels": []}],
+    })
+
+    upload = client.post("/api/upload", headers=headers, data={
+        "name": "Animated Tiger",
+        "description": "Store-ready tiger description",
+        "is_public": "true",
+        "asset_category": "creature",
+        "asset_styles": "stylized",
+        "asset_types": "mount, animated",
+        "runtime_metadata": json.dumps({
+            "behaviors": ["rideable"],
+            "mesh_stats": {"total_vertices": 999},
+            "physical": {"height": 99},
+            "animations": [{"name": "Old jaw"}],
+        }),
+        "file": (io.BytesIO(source_glb), "smushed_tiger.glb"),
+    }, content_type="multipart/form-data")
+    assert upload.status_code == 201, upload.get_json()
+    model_id = upload.get_json()["model"]["id"]
+
+    with app.app_context():
+        model = Model3D.get_by_id(model_id)
+        model.ai_status = "done"
+        model.ai_metadata = {"title": "Animated Tiger"}
+        model.ai_description = "An enriched tiger mount."
+        model.ai_tags = ["tiger", "mount"]
+        model.approve_game_ready = True
+        model.approve_asset_store = True
+        thumbnail_id = app.config["FILE_STORE"].put(
+            b"old thumbnail",
+            filename="tiger.webp",
+            content_type="image/webp",
+            metadata={"model_id": model_id, "kind": "thumbnail"},
+        )
+        preview_id = app.config["FILE_STORE"].put(
+            b"old preview",
+            filename="tiger-preview.webp",
+            content_type="image/webp",
+            metadata={"model_id": model_id, "kind": "preview"},
+        )
+        game_id = app.config["FILE_STORE"].put(
+            b"old game variant",
+            filename="tiger-game.glb",
+            content_type="model/gltf-binary",
+            metadata={"model_id": model_id, "kind": "game"},
+        )
+        model.thumbnail_file_id = str(thumbnail_id)
+        model.preview_file_id = str(preview_id)
+        original_file_id = model.gridfs_file_id
+        original_hash = model.content_hash
+        model.save()
+        ModelVariant.upsert(model_id, "game", str(game_id), file_format="glb", size=16, status="ready")
+
+    replace = client.post(f"/api/model/{model_id}/replace", headers=headers, data={
+        "file": (io.BytesIO(replacement_glb), "better_tiger.glb"),
+    }, content_type="multipart/form-data")
+    assert replace.status_code == 200, replace.get_json()
+    body = replace.get_json()
+    assert body["model"]["id"] == model_id
+    assert body["model"]["name"] == "Animated Tiger"
+    assert body["model"]["description"] == "Store-ready tiger description"
+    assert body["model"]["asset_category"] == "creature"
+    assert body["model"]["asset_styles"] == ["stylized"]
+    assert "mount" in body["model"]["asset_types"]
+    assert "animated" in body["model"]["asset_types"]
+    assert body["model"]["ai_status"] == "done"
+    assert body["model"]["ai_title"] == "Animated Tiger"
+    assert body["model"]["approve_game_ready"] is True
+    assert body["model"]["approve_asset_store"] is True
+    assert body["model"]["content_hash"] != original_hash
+    assert body["model"]["original_filename"] == "better_tiger.glb"
+    assert body["model"]["has_thumbnail"] is False
+    assert body["model"]["has_preview"] is False
+    assert body["replaced"]["media_invalidated"] is True
+    assert "game" in body["replaced"]["removed_variants"]
+    assert body["model"]["runtime_metadata"]["behaviors"] == ["rideable"]
+    assert body["model"]["runtime_metadata"]["animations"] == [{"name": "Roar", "duration": 1.25}]
+    assert body["model"]["runtime_metadata"]["replacements"][0]["content_hash"] == original_hash
+
+    with app.app_context():
+        refreshed = Model3D.get_by_id(model_id)
+        assert refreshed.gridfs_file_id != original_file_id
+        assert ModelVariant.get(model_id, "game") is None
+        assert _stored_file_exists(app, refreshed.gridfs_file_id)
+        assert not _stored_file_exists(app, original_file_id)
+        assert not _stored_file_exists(app, str(thumbnail_id))
+        assert not _stored_file_exists(app, str(preview_id))
+        assert not _stored_file_exists(app, str(game_id))
+
+
 def test_bearer_upload_enrich_approve_and_bundle():
     app = create_app()
     client = app.test_client()

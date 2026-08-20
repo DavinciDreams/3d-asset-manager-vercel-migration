@@ -2048,6 +2048,46 @@ def update_model(model_id):
         return jsonify({'error': 'Update failed. Please try again.'}), 500
 
 
+@api_bp.route('/model/<model_id>/replace', methods=['POST'])
+@api_bp.route('/model/<model_id>/file', methods=['PUT'])
+def replace_model_file(model_id):
+    """Replace a model's source binary without changing its immutable asset id."""
+    try:
+        model = Model3D.get_by_id(model_id)
+        if not model:
+            return jsonify({'error': 'Model not found'}), 404
+        if not _can_write_model(model):
+            return jsonify({'error': 'Access denied'}), 403
+
+        files = [f for f in request.files.getlist('file') if f and f.filename]
+        if len(files) != 1:
+            return jsonify({'error': 'Please upload exactly one replacement file.'}), 400
+
+        preserve_media = _as_bool(request.form.get('preserve_media', False))
+        result, error = _replace_model_source_file(model, files[0], preserve_media=preserve_media)
+        if error:
+            return jsonify({'error': error}), 400
+
+        return jsonify({
+            'success': True,
+            'message': 'Model file replaced successfully.',
+            'model': _serialize_model(result['model']),
+            'replaced': {
+                'model_id': result['model'].id,
+                'removed_variants': result['removed_variants'],
+                'media_invalidated': result['media_invalidated'],
+                'preserved_media': preserve_media,
+            },
+        })
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"API replace model file error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': 'Replace failed'}), 500
+
+
 def _encode_thumbnail_webp(png_bytes):
     """Transcode captured PNG thumbnail bytes to WebP once, at upload time.
 
@@ -2905,6 +2945,140 @@ def _store_one_upload(file, base_name, description, is_public, tags, allowed_ext
             flush=True,
         )
     return model, None
+
+
+def _runtime_metadata_for_replaced_file(existing, derived_runtime, replacement):
+    runtime = dict(Model3D.normalize_runtime_metadata(existing) or {})
+    for key in ('mesh_stats', 'physical', 'animations'):
+        runtime.pop(key, None)
+    runtime = _merge_runtime_metadata(runtime, derived_runtime)
+    replacements = runtime.get('replacements')
+    if not isinstance(replacements, list):
+        replacements = []
+    replacements.append(replacement)
+    runtime['replacements'] = replacements[-10:]
+    return Model3D.normalize_runtime_metadata(runtime)
+
+
+def _delete_cached_exports_for_model(model_id):
+    try:
+        fs = current_app.config['FILE_STORE']
+        with current_app.config['DB_ENGINE'].begin() as conn:
+            rows = conn.execute(select(asset_files.c.id, asset_files.c.metadata)).all()
+        for row in rows:
+            metadata = row.metadata or {}
+            if metadata.get('export_for') == str(model_id):
+                _delete_file_quietly(row.id, 'Cached export')
+    except Exception as e:
+        print(f"Cached export cleanup warning: {e}")
+
+
+def _delete_all_model_variants(model):
+    removed = []
+    for variant in ModelVariant.list_for_model(model.id):
+        removed.append(variant.kind)
+        _delete_file_quietly(variant.file_id, f"Old {variant.kind} variant")
+        ModelVariant.delete_for(model.id, variant.kind, variant.level)
+    return removed
+
+
+def _replace_model_source_file(model, file, *, preserve_media=False):
+    """Swap the source binary while preserving the immutable model id/catalog data."""
+    from werkzeug.utils import secure_filename
+
+    if not file or file.filename == '':
+        return None, 'Please select a file to upload.'
+
+    filename = secure_filename(file.filename)
+    file_extension = filename.rsplit('.', 1)[1].lower() if '.' in filename else ''
+    allowed_extensions = current_app.config['ALLOWED_EXTENSIONS']
+    if file_extension not in allowed_extensions:
+        return None, f'File type not supported (.{file_extension or "none"}).'
+
+    file_content = file.read()
+    file_size = len(file_content)
+    max_bytes = current_app.config['MAX_FILE_BYTES']
+    if file_size == 0:
+        return None, 'File is empty.'
+    if file_size > max_bytes:
+        limit_mb = max_bytes // (1024 * 1024)
+        return None, f'File too large. Maximum size is {limit_mb}MB.'
+
+    content_hash = hashlib.sha256(file_content).hexdigest()
+    derived_asset_types, derived_runtime_metadata = _file_derived_metadata(file_content, file_extension)
+    previous = {
+        'at': datetime.utcnow().isoformat() + 'Z',
+        'content_hash': model.content_hash,
+        'file_format': model.file_format,
+        'file_size': model.file_size,
+        'original_filename': model.original_filename,
+        'gridfs_file_id': model.gridfs_file_id,
+    }
+
+    fs = current_app.config['FILE_STORE']
+    old_file_ids = [
+        model.gridfs_file_id,
+        model.viewable_file_id,
+        model.vrma_file_id,
+    ]
+    old_thumbnail_id = model.thumbnail_file_id
+    old_preview_id = model.preview_file_id
+    new_file_id = fs.put(
+        file_content,
+        filename=filename,
+        content_type=file.content_type or _mime_for(file_extension),
+        metadata={
+            'original_filename': file.filename,
+            'uploaded_by': model.user_id,
+            'replaces_model_id': model.id,
+            'previous_content_hash': model.content_hash,
+            'content_hash': content_hash,
+        }
+    )
+
+    model.file_format = file_extension
+    model.file_size = file_size
+    model.content_hash = content_hash
+    model.original_filename = file.filename
+    model.gridfs_file_id = str(new_file_id)
+    model.viewable_file_id = None
+    model.viewable_format = None
+    model.vrma_file_id = None
+    model.conversion_error = None
+    model.conversion_claimed_at = None
+    model.asset_types = _merge_tags(_clean_asset_types(model.asset_types), derived_asset_types)
+    model.runtime_metadata = _runtime_metadata_for_replaced_file(
+        model.runtime_metadata,
+        derived_runtime_metadata,
+        previous,
+    )
+    if file_extension == 'vrm':
+        model.tags = _merge_tags(model.tags, ['avatar', 'vrm'])
+        model.asset_types = _merge_tags(model.asset_types, ['avatar', 'vrm'])
+    if not preserve_media:
+        model.thumbnail_file_id = None
+        model.preview_file_id = None
+
+    from app.conversion import enqueue
+    enqueue(model, enabled=current_app.config.get('ENABLE_CONVERSION', True))
+    model.save()
+
+    removed_variants = _delete_all_model_variants(model)
+    _delete_cached_exports_for_model(model.id)
+    for file_id in old_file_ids:
+        if file_id and str(file_id) != str(new_file_id):
+            _delete_file_quietly(file_id, 'Old source file')
+    if not preserve_media:
+        _delete_file_quietly(old_thumbnail_id, 'Old thumbnail')
+        _delete_file_quietly(old_preview_id, 'Old preview')
+
+    _maybe_create_vrm_avatar_variant(model, file_content)
+    _maybe_autostart_game_optimization(model)
+    return {
+        'model': model,
+        'removed_variants': sorted(set(removed_variants)),
+        'media_invalidated': not preserve_media and bool(old_thumbnail_id or old_preview_id),
+    }, None
 
 
 def _serialize_model(model):

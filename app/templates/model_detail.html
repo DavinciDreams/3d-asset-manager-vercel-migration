@@ -893,6 +893,10 @@
                                 class="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 transition">
                             <i class="fas fa-pen mr-1"></i>Edit Details
                         </button>
+                        <button type="button" onclick="toggleReplaceFileForm()"
+                                class="bg-amber-600 text-white px-4 py-2 rounded hover:bg-amber-700 transition">
+                            <i class="fas fa-sync-alt mr-1"></i>Replace File
+                        </button>
                         <button data-model-id="{{ model.id }}"
                                 onclick="deleteModel(this.getAttribute('data-model-id'))"
                                 class="bg-red-600 text-white px-4 py-2 rounded hover:bg-red-700 transition">
@@ -900,6 +904,31 @@
                         </button>
                     </div>
                     <p id="ai-enrich-status" class="mt-2 text-sm text-gray-600"></p>
+
+                    <form id="replace-file-form" class="hidden mt-4 space-y-4 bg-amber-50 p-4 rounded-lg border border-amber-200">
+                        <div>
+                            <label for="replacement-file" class="block text-sm font-semibold text-gray-700 mb-1">Replacement model file</label>
+                            <input type="file" id="replacement-file" name="file" required
+                                   accept=".glb,.gltf,.obj,.fbx,.dae,.3ds,.ply,.stl,.vrm,.vrma,.bvh"
+                                   class="w-full border border-amber-200 rounded px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-amber-500">
+                        </div>
+                        <div class="flex items-center">
+                            <input type="checkbox" id="replace-preserve-media" name="preserve_media"
+                                   class="h-4 w-4 text-amber-600 border-gray-300 rounded">
+                            <label for="replace-preserve-media" class="ml-2 text-sm text-gray-700">Keep current thumbnail and preview</label>
+                        </div>
+                        <div class="flex space-x-2">
+                            <button type="submit" id="replace-file-submit"
+                                    class="bg-amber-600 text-white px-4 py-2 rounded hover:bg-amber-700 transition">
+                                Replace File
+                            </button>
+                            <button type="button" onclick="toggleReplaceFileForm()"
+                                    class="bg-gray-300 text-gray-800 px-4 py-2 rounded hover:bg-gray-400 transition">
+                                Cancel
+                            </button>
+                        </div>
+                        <p id="replace-file-status" class="text-sm text-gray-600"></p>
+                    </form>
 
                     <!-- Inline edit form (hidden until "Edit Details" is clicked) -->
                     <form id="edit-form" class="hidden mt-4 space-y-4 bg-gray-50 p-4 rounded-lg">
@@ -2798,6 +2827,11 @@ function toggleEditForm() {
     if (form) form.classList.toggle('hidden');
 }
 
+function toggleReplaceFileForm() {
+    const form = document.getElementById('replace-file-form');
+    if (form) form.classList.toggle('hidden');
+}
+
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -3033,54 +3067,104 @@ function resetDefaultView() {
 // Submit metadata edits (only available to model owner)
 document.addEventListener('DOMContentLoaded', function() {
     const editForm = document.getElementById('edit-form');
-    if (!editForm) return;
+    if (editForm) {
+        editForm.addEventListener('submit', function(e) {
+            e.preventDefault();
 
-    editForm.addEventListener('submit', function(e) {
-        e.preventDefault();
+            const payload = {
+                name: document.getElementById('edit-name').value.trim(),
+                description: document.getElementById('edit-description').value.trim(),
+                is_public: document.getElementById('edit-public').checked,
+                tags: document.getElementById('edit-tags').value,
+                asset_category: document.getElementById('edit-asset-category').value,
+                asset_styles: document.getElementById('edit-asset-styles').value,
+                asset_types: document.getElementById('edit-asset-types').value
+            };
 
-        const payload = {
-            name: document.getElementById('edit-name').value.trim(),
-            description: document.getElementById('edit-description').value.trim(),
-            is_public: document.getElementById('edit-public').checked,
-            tags: document.getElementById('edit-tags').value,
-            asset_category: document.getElementById('edit-asset-category').value,
-            asset_styles: document.getElementById('edit-asset-styles').value,
-            asset_types: document.getElementById('edit-asset-types').value
-        };
+            if (!payload.name) {
+                alert('Title cannot be empty.');
+                return;
+            }
 
-        if (!payload.name) {
-            alert('Title cannot be empty.');
-            return;
-        }
+            const submitBtn = editForm.querySelector('button[type="submit"]');
+            const originalText = submitBtn.textContent;
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Saving...';
 
-        const submitBtn = editForm.querySelector('button[type="submit"]');
-        const originalText = submitBtn.textContent;
-        submitBtn.disabled = true;
-        submitBtn.textContent = 'Saving...';
+            fetch('/api/model/{{ model.id }}', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            })
+            .then(response => response.json())
+            .then(data => {
+                if (data.success) {
+                    // Reload to reflect the updated title/description/visibility
+                    window.location.reload();
+                } else {
+                    alert('Error updating model: ' + (data.error || 'Unknown error'));
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = originalText;
+                }
+            })
+            .catch(error => {
+                alert('Error updating model');
+                console.error('Error:', error);
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+            });
+        });
+    }
 
-        fetch('/api/model/{{ model.id }}', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        })
-        .then(response => response.json())
-        .then(data => {
-            if (data.success) {
-                // Reload to reflect the updated title/description/visibility
-                window.location.reload();
-            } else {
-                alert('Error updating model: ' + (data.error || 'Unknown error'));
+    const replaceForm = document.getElementById('replace-file-form');
+    if (replaceForm) {
+        replaceForm.addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const fileInput = document.getElementById('replacement-file');
+            const preserveMedia = document.getElementById('replace-preserve-media');
+            const status = document.getElementById('replace-file-status');
+            const submitBtn = document.getElementById('replace-file-submit');
+            const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+            if (!file) {
+                alert('Choose a replacement model file first.');
+                return;
+            }
+            if (!confirm('Replace this model file while keeping the same asset id? Existing world placements will use the new file.')) {
+                return;
+            }
+
+            const originalText = submitBtn.textContent;
+            const fd = new FormData();
+            fd.append('file', file);
+            if (preserveMedia && preserveMedia.checked) {
+                fd.append('preserve_media', 'true');
+            }
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Replacing...';
+            if (status) status.textContent = 'Uploading replacement file...';
+            try {
+                const response = await fetch('/api/model/{{ model.id }}/replace', {
+                    method: 'POST',
+                    body: fd,
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok || !data.success) {
+                    throw new Error(data.error || 'Replacement failed.');
+                }
+                if (status) status.textContent = 'Replacement saved. Refreshing...';
+                const next = new URL(window.location.href);
+                if (!(preserveMedia && preserveMedia.checked)) {
+                    next.searchParams.set('capture', '1');
+                }
+                window.location.href = next.toString();
+            } catch (error) {
+                alert('Error replacing model file: ' + error.message);
+                if (status) status.textContent = '';
                 submitBtn.disabled = false;
                 submitBtn.textContent = originalText;
             }
-        })
-        .catch(error => {
-            alert('Error updating model');
-            console.error('Error:', error);
-            submitBtn.disabled = false;
-            submitBtn.textContent = originalText;
         });
-    });
+    }
 });
 
 // Delete model function (only available to model owner)
