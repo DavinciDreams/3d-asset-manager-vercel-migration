@@ -19,7 +19,8 @@ import json
 import os
 import sys
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+from types import SimpleNamespace
 
 
 def _env_token() -> str:
@@ -38,6 +39,29 @@ def _env_token() -> str:
 # Per-call timeout (ms) for Playwright APIRequest calls to the app/MinIO so a
 # hung backend can never stall a whole poll cycle.
 API_REQUEST_TIMEOUT_MS = int(os.environ.get("MEDIA_CAPTURE_API_TIMEOUT", "30")) * 1000
+
+
+def _needs_capture_auth(base_url: str, url: str, method: str) -> bool:
+    base, target = urlsplit(base_url), urlsplit(url)
+    if (base.scheme, base.netloc) != (target.scheme, target.netloc):
+        return False
+    path = target.path
+    if method == "GET":
+        return path.startswith("/model/") or path == "/animations"
+    return method == "POST" and path.startswith("/api/model/") and path.endswith(("/thumbnail", "/preview"))
+
+
+def _capture_route(route, base_url: str, headers: dict):
+    # Never put the service token on scripts, CDN assets or redirect destinations.
+    req = route.request
+    if _needs_capture_auth(base_url, req.url, req.method):
+        response = route.fetch(headers={**req.headers, **headers}, max_redirects=0)
+        try:
+            route.fulfill(response=response)
+        finally:
+            response.dispose()
+    else:
+        route.continue_()
 
 
 def _absolute(base_url: str, path: str) -> str:
@@ -230,13 +254,20 @@ def main(argv: list[str] | None = None) -> int:
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=not args.show)
-        context = browser.new_context(extra_http_headers=headers)
+        context = browser.new_context(service_workers="block")
+        api = None
+        if headers:
+            context.route("**/*", lambda route: _capture_route(route, args.base_url, headers))
+            api = playwright.request.new_context(extra_http_headers=headers)
         # Cap every navigation/wait so a single bad asset can't wedge the worker.
         context.set_default_navigation_timeout(args.capture_timeout * 1000)
         context.set_default_timeout(args.capture_timeout * 1000)
         page = context.new_page()
         if args.username and args.password:
             _login(page, args.base_url, args.username, args.password)
+        if api:
+            # Only queue operations use a dedicated authenticated request client.
+            context = SimpleNamespace(request=api)
 
         try:
             while True:
@@ -302,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 time.sleep(args.interval)
         finally:
+            if api:
+                api.dispose()
             browser.close()
 
     return 0

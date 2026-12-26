@@ -1108,6 +1108,7 @@ let HAS_THUMBNAIL = {{ (model.thumbnail_file_id is not none) | tojson }};
 let HAS_PREVIEW = {{ (model.preview_file_id is not none) | tojson }};
 // Can the current user manage this model? Used for owner/admin-only tools.
 const IS_OWNER = {{ can_manage_model | tojson }};
+const CAN_CAPTURE_MEDIA = IS_OWNER || {{ worker_capture | default(false) | tojson }};
 let MODEL_RUNTIME_METADATA = {{ (model.runtime_metadata or {}) | tojson }};
 // Whether a baked fixed-eyes/mouth variant already exists. The Fix Eyes/Mouth
 // editors load THIS as their base (not the original) so prior fixes carry into
@@ -1150,6 +1151,11 @@ function variantUrlWithCacheKey(url, variant) {
 // game build -> original. Matches browse + galleries while keeping fresh
 // roundtrips visible immediately.
 function bestVariant() {
+    // The load handler deliberately ignores game and LOD variants when recording.
+    // Give the worker the canonical source even if optimization won the race.
+    if (CAPTURE_ENABLED && CAN_CAPTURE_MEDIA && (FORCE_CAPTURE || FORCE_REGEN)) {
+        return HAS_FIXED_VARIANT ? 'fixed_eyes' : 'original';
+    }
     if (GAME_VARIANT_IS_DEFAULT && (!HAS_FIXED_VARIANT || GAME_VARIANT_USES_FIXED || GAME_VARIANT_USES_RIGGED)) return 'game';
     if (HAS_RIGGED_VARIANT) return 'rigged';
     if (HAS_FIXED_VARIANT) return 'fixed_eyes';
@@ -1194,10 +1200,10 @@ function loadDetailModel(modelId, variant, opts = {}) {
             if (CAPTURE_ENABLED && variant === captureVariant) {
                 const shouldCaptureThumbnail = FORCE_REGEN || (!HAS_THUMBNAIL && (FORCE_CAPTURE || AUTO_CAPTURE_THUMBNAIL));
                 const shouldCapturePreview = FORCE_REGEN || (!HAS_PREVIEW && (FORCE_CAPTURE || AUTO_CAPTURE_PREVIEW));
-                if (IS_OWNER && shouldCaptureThumbnail) {
+                if (CAN_CAPTURE_MEDIA && shouldCaptureThumbnail) {
                     setTimeout(() => captureThumbnail(false), 800);
                 }
-                if (IS_OWNER && !SAVED_CAMERA_ORBIT && shouldCapturePreview) {
+                if (CAN_CAPTURE_MEDIA && !SAVED_CAMERA_ORBIT && shouldCapturePreview) {
                     setTimeout(() => captureModelViewerPreview(), 1200);
                 }
             }

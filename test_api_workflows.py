@@ -1741,6 +1741,38 @@ def test_vrm_detail_capture_flags_do_not_break_avatar_loader():
     assert "mediaFlag('captureEnabled')" in detail
 
 
+def test_service_capture_uses_original_without_owner_controls(monkeypatch):
+    monkeypatch.setenv("AUTO_GAME_OPTIMIZE", "0")
+    monkeypatch.setenv("ASSET_MANAGER_API_TOKEN", "capture-fixture")
+    client = create_app().test_client()
+    headers = {"Authorization": "Bearer capture-fixture"}
+    response = client.post("/api/upload", headers=headers, data={
+        "name": "Lantern", "is_public": "true",
+        "file": (io.BytesIO(b"glTF" + bytes(64)), "lantern.glb"),
+    }, content_type="multipart/form-data")
+    assert response.status_code == 201, response.get_json()
+    path = "/model/" + response.get_json()["model"]["id"]
+    for query, auth, enabled in [("", headers, False), ("?capture=1", {}, False),
+                                 ("?capture=1", headers, True)]:
+        html = client.get(path + query, headers=auth).get_data(as_text=True)
+        assert "const IS_OWNER = false;" in html
+        assert "const CAN_CAPTURE_MEDIA = IS_OWNER || " + str(enabled).lower() + ";" in html
+        assert 'id="edit-asset-category"' not in html
+        assert "if (CAN_CAPTURE_MEDIA && shouldCaptureThumbnail)" in html
+        assert "return HAS_FIXED_VARIANT ? 'fixed_eyes' : 'original';" in html
+
+
+def test_capture_service_header_scope():
+    from scripts.backfill_media_capture import _needs_capture_auth
+    base = "https://assets.test"
+    assert _needs_capture_auth(base, base + "/model/abc?capture=1", "GET")
+    assert _needs_capture_auth(base, base + "/api/model/abc/thumbnail", "POST")
+    assert _needs_capture_auth(base, base + "/api/model/abc/preview", "POST")
+    assert not _needs_capture_auth(base, "https://cdn.test/model/abc", "GET")
+    assert not _needs_capture_auth(base, "http://assets.test/model/abc", "GET")
+    assert not _needs_capture_auth(base, base + "/api/model/abc/replace", "POST")
+
+
 def test_model_detail_escapes_metadata_in_viewer_script(monkeypatch):
     monkeypatch.setenv("AUTO_GAME_OPTIMIZE", "0")
     app = create_app()
