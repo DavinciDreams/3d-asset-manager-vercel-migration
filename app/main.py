@@ -578,6 +578,13 @@ def model_detail(model_id):
                 flash('You do not have permission to view this model.', 'error')
                 return redirect(url_for('main.browse'))
         
+        # The queue runner has service credentials, not a browser login.
+        # Keep private visibility, owner controls and the upload API checks separate.
+        worker_capture = False
+        if model.is_public and request.args.get('capture') == '1' and not current_user.is_authenticated:
+            from app.api import _authorized_service_token
+            worker_capture = _authorized_service_token()
+
         # Get model owner info
         owner = User.get_by_id(model.user_id)
 
@@ -665,6 +672,7 @@ def model_detail(model_id):
                                detail_animation_preview_url=detail_animation_preview_url,
                                model_is_meshopt=model_is_meshopt,
                                can_manage_model=user_can_manage_model,
+                               worker_capture=worker_capture,
                                client_capture_enabled=_env_bool('CLIENT_MEDIA_CAPTURE_ENABLED', True),
                                auto_capture_thumbnail=_env_bool('AUTO_CAPTURE_THUMBNAILS', True),
                                auto_capture_preview=_env_bool('AUTO_CAPTURE_PREVIEW_VIDEOS', True))
